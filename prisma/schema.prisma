@@ -1,0 +1,382 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─── Enums ───────────────────────────────────────────────────────────────────
+
+enum Role {
+  SUPER_ADMIN
+  ADMIN
+  DISPATCHER
+  TECHNICIAN
+  CUSTOMER
+}
+
+enum JobStatus {
+  REQUESTED
+  CONFIRMED
+  ASSIGNED
+  ENROUTE
+  INPROGRESS
+  COMPLETED
+  PAID
+  CANCELLED
+}
+
+enum PaymentStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+  REFUNDED
+}
+
+enum PayoutStatus {
+  PENDING
+  PROCESSING
+  SETTLED
+  FAILED
+}
+
+enum PlanType {
+  FREE
+  PRO
+  ENTERPRISE
+}
+
+enum TechAvailability {
+  AVAILABLE
+  BUSY
+  OFF
+}
+
+enum RazorpayStatus {
+  NOT_CONNECTED
+  PENDING
+  CONNECTED
+}
+
+// ─── Company (Tenant) ────────────────────────────────────────────────────────
+
+model Company {
+  id                String         @id @default(cuid())
+  name              String
+  slug              String         @unique
+  city              String         @default("")
+  plan              PlanType       @default(FREE)
+  razorpayAccountId String?
+  razorpayStatus    RazorpayStatus @default(NOT_CONNECTED)
+  gstin             String?
+  supportPhone      String?
+  about             String?
+  logoUrl           String?
+  businessHours     Json? // { Mon: { open: "08:00", close: "20:00", enabled: true }, ... }
+  isActive          Boolean        @default(true)
+  createdAt         DateTime       @default(now())
+  updatedAt         DateTime       @updatedAt
+
+  users         User[]
+  technicians   TechnicianProfile[]
+  customers     CustomerProfile[]
+  jobs          Job[]
+  services      Service[]
+  payments      Payment[]
+  payouts       Payout[]
+  notifications Notification[]
+  activityLogs  ActivityLog[]
+  reviews       Review[]
+  subscription  Subscription?
+
+  @@index([slug])
+  @@index([isActive])
+}
+
+// ─── User (all roles) ────────────────────────────────────────────────────────
+
+model User {
+  id               String    @id @default(cuid())
+  email            String    @unique
+  passwordHash     String?
+  name             String
+  role             Role      @default(CUSTOMER)
+  companyId        String? // null for SUPER_ADMIN
+  googleId         String?   @unique
+  refreshToken     String?
+  emailVerified    Boolean   @default(false)
+  emailVerifyToken String?
+  resetToken       String?
+  resetTokenExpiry DateTime?
+  lastLoginAt      DateTime?
+  isActive         Boolean   @default(true)
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  company           Company?           @relation(fields: [companyId], references: [id])
+  technicianProfile TechnicianProfile?
+  customerProfile   CustomerProfile?
+  notifications     Notification[]
+  activityLogs      ActivityLog[]
+  accounts          Account[]
+
+  @@index([companyId])
+  @@index([role])
+  @@index([email])
+}
+
+model Account {
+  id                 String  @id @default(cuid())
+  userId             String
+  type               String
+  provider           String
+  providerAccountId  String
+  refresh_token      String? @db.Text
+  access_token       String? @db.Text
+  expires_at         Int?
+  token_type         String?
+  scope              String?
+  id_token           String? @db.Text
+  session_state      String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+  @@index([userId])
+}
+
+// ─── Technician Profile ───────────────────────────────────────────────────────
+
+model TechnicianProfile {
+  id             String           @id @default(cuid())
+  userId         String           @unique
+  companyId      String
+  skills         String[]
+  zone           String           @default("")
+  availability   TechAvailability @default(AVAILABLE)
+  rating         Float            @default(5.0)
+  jobsMonth      Int              @default(0)
+  onTimePercent  Int              @default(100)
+  hue            Int              @default(210) // For avatar color
+  lat            Float?
+  lng            Float?
+  lastLocationAt DateTime?
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+
+  user    User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  company Company  @relation(fields: [companyId], references: [id])
+  jobs    Job[]
+  payouts Payout[]
+  reviews Review[]
+
+  @@index([companyId])
+  @@index([availability])
+}
+
+// ─── Customer Profile ─────────────────────────────────────────────────────────
+
+model CustomerProfile {
+  id        String   @id @default(cuid())
+  userId    String   @unique
+  companyId String
+  address   String   @default("")
+  ltv       Int      @default(0) // lifetime value in paise/smallest unit
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user    User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  company Company  @relation(fields: [companyId], references: [id])
+  jobs    Job[]
+  reviews Review[]
+
+  @@index([companyId])
+}
+
+// ─── Service Catalog ─────────────────────────────────────────────────────────
+
+model Service {
+  id           String   @id @default(cuid())
+  companyId    String
+  name         String
+  category     String
+  basePrice    Int // in paise
+  durationMins Int      @default(60)
+  description  String   @default("")
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  company Company @relation(fields: [companyId], references: [id])
+  jobs    Job[]
+
+  @@index([companyId])
+  @@index([category])
+}
+
+// ─── Job / Order ─────────────────────────────────────────────────────────────
+
+model Job {
+  id              String    @id @default(cuid()) // formatted as FS-XXXX on display
+  jobNumber       String    @unique // e.g. "FS-2291"
+  companyId       String
+  customerId      String
+  technicianId    String?
+  serviceId       String?
+  status          JobStatus @default(REQUESTED)
+  scheduledAt     DateTime
+  price           Int // in paise
+  description     String    @default("")
+  address         String
+  phone           String    @default("")
+  photos          String[] // S3 URLs
+  signatureUrl    String? // S3 URL
+  completionNotes String?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  company    Company            @relation(fields: [companyId], references: [id])
+  customer   CustomerProfile    @relation(fields: [customerId], references: [id])
+  technician TechnicianProfile? @relation(fields: [technicianId], references: [id])
+  service    Service?           @relation(fields: [serviceId], references: [id])
+  payment    Payment?
+  review     Review?
+
+  @@index([companyId])
+  @@index([status])
+  @@index([technicianId])
+  @@index([customerId])
+  @@index([scheduledAt])
+}
+
+// ─── Payment ─────────────────────────────────────────────────────────────────
+
+model Payment {
+  id                String        @id @default(cuid())
+  companyId         String
+  jobId             String        @unique
+  customerId        String
+  amountTotal       Int // paise
+  platformFee       Int           @default(0) // paise (3%)
+  companyAmount     Int           @default(0) // paise
+  technicianAmount  Int           @default(0) // paise
+  razorpayOrderId   String?       @unique
+  razorpayPaymentId String?
+  razorpaySignature String?
+  status            PaymentStatus @default(PENDING)
+  paidAt            DateTime?
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+
+  company Company @relation(fields: [companyId], references: [id])
+  job     Job     @relation(fields: [jobId], references: [id])
+
+  @@index([companyId])
+  @@index([status])
+}
+
+// ─── Payout ──────────────────────────────────────────────────────────────────
+
+model Payout {
+  id               String       @id @default(cuid())
+  companyId        String
+  technicianId     String
+  amount           Int // paise
+  razorpayPayoutId String?
+  status           PayoutStatus @default(PENDING)
+  settledAt        DateTime?
+  createdAt        DateTime     @default(now())
+
+  company    Company           @relation(fields: [companyId], references: [id])
+  technician TechnicianProfile @relation(fields: [technicianId], references: [id])
+
+  @@index([companyId])
+  @@index([technicianId])
+  @@index([status])
+}
+
+// ─── Review ───────────────────────────────────────────────────────────────────
+
+model Review {
+  id           String   @id @default(cuid())
+  companyId    String
+  jobId        String   @unique
+  customerId   String
+  technicianId String
+  rating       Int // 1–5
+  text         String   @default("")
+  createdAt    DateTime @default(now())
+
+  company    Company           @relation(fields: [companyId], references: [id])
+  job        Job               @relation(fields: [jobId], references: [id])
+  customer   CustomerProfile   @relation(fields: [customerId], references: [id])
+  technician TechnicianProfile @relation(fields: [technicianId], references: [id])
+
+  @@index([companyId])
+  @@index([technicianId])
+}
+
+// ─── Subscription ────────────────────────────────────────────────────────────
+
+model Subscription {
+  id            String    @id @default(cuid())
+  companyId     String    @unique
+  plan          PlanType  @default(FREE)
+  priceMonthly  Int       @default(0) // paise
+  startedAt     DateTime  @default(now())
+  expiresAt     DateTime?
+  razorpaySubId String?
+  isActive      Boolean   @default(true)
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  company Company @relation(fields: [companyId], references: [id])
+}
+
+// ─── Notification ─────────────────────────────────────────────────────────────
+
+model Notification {
+  id        String   @id @default(cuid())
+  companyId String
+  userId    String
+  title     String
+  message   String
+  type      String   @default("info") // info | ok | bad | live | ai
+  isRead    Boolean  @default(false)
+  link      String?
+  createdAt DateTime @default(now())
+
+  company Company @relation(fields: [companyId], references: [id])
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([companyId])
+  @@index([isRead])
+}
+
+// ─── Activity Log ─────────────────────────────────────────────────────────────
+
+model ActivityLog {
+  id        String   @id @default(cuid())
+  companyId String? // null for super-admin actions
+  userId    String
+  action    String // e.g. "job.status_changed", "tech.assigned"
+  entity    String // e.g. "Job", "User"
+  entityId  String
+  meta      Json? // extra context
+  createdAt DateTime @default(now())
+
+  company Company? @relation(fields: [companyId], references: [id])
+  user    User     @relation(fields: [userId], references: [id])
+
+  @@index([companyId])
+  @@index([userId])
+  @@index([entity])
+  @@index([createdAt])
+}
